@@ -5,6 +5,7 @@
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//bazel:cargo_vet.bzl", "cargo_deny_test", "cargo_vet_test")
 load("//bazel:protoc.bzl", "protoc_include_dir", "protoc_vars", "resolved_protoc")
 load(
     "//bazel:rust_suites.bzl",
@@ -274,4 +275,118 @@ py_test(
     },
     main = "postgres_migrations_policy_test.py",
     deps = ["@pip//pglast"],
+)
+
+# ---------------------------------------------------------------------------
+# Rust dependency vetting (`common-ci.yml` `dependency_vetting` parity)
+# ---------------------------------------------------------------------------
+
+config_setting(
+    name = "linux_x86_64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+config_setting(
+    name = "linux_aarch64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+config_setting(
+    name = "darwin_arm64",
+    constraint_values = [
+        "@platforms//os:osx",
+        "@platforms//cpu:arm64",
+    ],
+)
+
+config_setting(
+    name = "darwin_x86_64",
+    constraint_values = [
+        "@platforms//os:osx",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+alias(
+    name = "cargo_deny_bin",
+    actual = select({
+        ":linux_x86_64": "@cargo_deny_linux_x86_64//:cargo-deny",
+        ":linux_aarch64": "@cargo_deny_linux_aarch64//:cargo-deny",
+        ":darwin_arm64": "@cargo_deny_darwin_arm64//:cargo-deny",
+        ":darwin_x86_64": "@cargo_deny_darwin_x86_64//:cargo-deny",
+        "//conditions:default": "@cargo_deny_linux_x86_64//:cargo-deny",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":linux_aarch64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+alias(
+    name = "cargo_vet_bin",
+    actual = select({
+        ":linux_x86_64": "@cargo_vet_linux_x86_64//:cargo-vet",
+        ":darwin_arm64": "@cargo_vet_darwin_arm64//:cargo-vet",
+        ":darwin_x86_64": "@cargo_vet_darwin_x86_64//:cargo-vet",
+        "//conditions:default": "@cargo_vet_linux_x86_64//:cargo-vet",
+    }),
+    target_compatible_with = select({
+        ":linux_x86_64": [],
+        ":darwin_arm64": [],
+        ":darwin_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+cargo_deny_test(
+    name = "cargo_deny_test",
+    size = "medium",
+    data = [
+        "//:Cargo.lock",
+        "//:deny.toml",
+        "//:workspace_crate_sources",
+    ],
+    # cargo metadata and RustSec advisory-db fetch require outbound network:
+    # - `external` excludes this target from `--config=ci` (RBE) while keeping it
+    #   runnable via the standalone `.github/workflows/bazel-dependency-vetting-ci.yml`
+    #   workflow without needing `manual`.
+    # - `no-cache` prevents reusing a cached pass when new advisories are
+    #   published against an unchanged Cargo.lock.
+    tags = [
+        "external",
+        "no-cache",
+        "no-remote-exec",
+        "requires-network",
+    ],
+    tool = ":cargo_deny_bin",
+)
+
+cargo_vet_test(
+    name = "cargo_vet_test",
+    size = "medium",
+    data = [
+        "//:Cargo.lock",
+        "//:workspace_crate_sources",
+    ],
+    supply_chain = ["//:supply_chain_files"],
+    # supply-chain audits use the checked-in imports.lock via --locked, but
+    # cargo-vet unconditionally invokes `cargo metadata` which needs external
+    # crate Cargo.toml manifests (including git deps) that rules_rs does not
+    # export as a Cargo vendor tree. `external` keeps `--config=ci` (RBE)
+    # 100% hermetic.
+    tags = [
+        "external",
+        "no-remote-exec",
+        "requires-network",
+    ],
+    tool = ":cargo_vet_bin",
 )
