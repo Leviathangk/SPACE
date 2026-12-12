@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -40,6 +41,28 @@ func TestBuildProvisionAndTeardownPlans(t *testing.T) {
 	}
 	if !reflect.DeepEqual(steps, wantSteps) {
 		t.Fatalf("steps = %#v, want %#v", steps, wantSteps)
+	}
+
+	preSteps, _, err := buildProvisionPlan(provisionConfig{
+		ClusterName:         "space-local",
+		Substrate:           "direct",
+		RustBuild:           "release",
+		StorageCreds:        "static",
+		TelemetryMode:       "otel",
+		ObsLayout:           "ci",
+		BootstrapTimeout:    "1800",
+		PrebuiltRustImageID: "sha256:deadbeef",
+		PrebuiltRustSHA:     "0123456789abcdef",
+		PrecreatedCluster:   true,
+	})
+	if err != nil {
+		t.Fatalf("buildProvisionPlan(PrecreatedCluster=true) failed: %v", err)
+	}
+	wantPreSteps := [][]string{
+		{"bash", "infra/space/kind/scripts/up.sh"},
+	}
+	if !reflect.DeepEqual(preSteps, wantPreSteps) {
+		t.Fatalf("precreated steps = %#v, want %#v", preSteps, wantPreSteps)
 	}
 
 	wantEnv := map[string]string{
@@ -196,7 +219,7 @@ func TestKindPluginRefusesExistingCluster(t *testing.T) {
 			loadCalled = true
 			return "", nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -245,7 +268,7 @@ func TestKindPluginRollsBackOnProvisionFailure(t *testing.T) {
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
 		loadImagesFn:    func(context.Context, *imagesManifest) (string, error) { return "sha256:abc", nil },
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
 			cancel()
 			return true, errors.New("tilt up timed out")
 		},
@@ -305,7 +328,7 @@ func TestKindPluginFailsOnClusterLookupError(t *testing.T) {
 			loadCalled = true
 			return "", nil
 		},
-		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string) (bool, error) {
+		provisionFn: func(context.Context, string, string, string, string, string, string, string, string, string, bool) (bool, error) {
 			provisionCalled = true
 			return false, nil
 		},
@@ -365,7 +388,7 @@ func TestKindPluginSkipsRollbackBeforeClusterCreation(t *testing.T) {
 		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
 		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
 		loadImagesFn:    func(context.Context, *imagesManifest) (string, error) { return "sha256:loaded", nil },
-		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, rustImageID string) (bool, error) {
+		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, rustImageID string, _ bool) (bool, error) {
 			observedKubeconfigDir = filepath.Dir(kubeconfigPath)
 			observedRustImageID = rustImageID
 			return false, errors.New("inspecting space-rust-build-kind:local image ID: not found")
@@ -499,4 +522,149 @@ func TestAcquireClusterLockSerializesAccess(t *testing.T) {
 		t.Fatalf("expected lock to be acquirable after unlock, got %v", err)
 	}
 	_ = syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
+}
+
+func TestDestroyFixtureSkipsTeardownWhenConfigured(t *testing.T) {
+	t.Setenv("SPACE_KIND_SKIP_TEARDOWN", "1")
+
+	kubeDir := t.TempDir()
+	kubePath := filepath.Join(kubeDir, "kubeconfig")
+	if err := os.WriteFile(kubePath, []byte("apiVersion: v1\n"), 0o600); err != nil {
+		t.Fatalf("write kubeconfig: %v", err)
+	}
+	stateBytes, err := json.Marshal(instanceState{
+		ClusterName:   "space-local",
+		Kubeconfig:    kubePath,
+		KubeconfigDir: kubeDir,
+		RepoRoot:      "/repo",
+		DryRun:        false,
+	})
+	if err != nil {
+		t.Fatalf("marshal state: %v", err)
+	}
+
+	teardownCalled := false
+	lockCalled := false
+	p := &kindPlugin{
+		lockClusterFn: func(string) (func(), error) {
+			lockCalled = true
+			return func() {}, nil
+		},
+		teardownFn: func(context.Context, string, string, string) error {
+			teardownCalled = true
+			return nil
+		},
+	}
+
+	if _, err := p.DestroyFixture(context.Background(), &systemtestpb.DestroyRequest{
+		InstanceData: stateBytes,
+	}); err != nil {
+		t.Fatalf("DestroyFixture failed: %v", err)
+	}
+	if teardownCalled || lockCalled {
+		t.Fatalf("expected teardown and lock to be skipped: teardown=%v lock=%v", teardownCalled, lockCalled)
+	}
+	if _, err := os.Stat(kubeDir); !os.IsNotExist(err) {
+		t.Fatalf("expected kubeconfig dir %s to still be removed", kubeDir)
+	}
+}
+
+func TestLoadOCIImagesParallel(t *testing.T) {
+	images := []imageEntry{
+		{Tag: "space-api:local"},
+		{Tag: rustBuildKindTag},
+		{Tag: "space-data-plane:local"},
+	}
+	paths := []string{"/a.tar", "/b.tar", "/c.tar"}
+
+	// Verify concurrent execution and rust image ID propagation.
+	var inFlight atomic.Int32
+	allStarted := make(chan struct{})
+	id, err := loadOCIImagesParallel(context.Background(), images, paths, func(_ context.Context, img imageEntry, _ string) (string, error) {
+		if inFlight.Add(1) == int32(len(images)) {
+			close(allStarted)
+		}
+		<-allStarted
+		if img.Tag == rustBuildKindTag {
+			return "sha256:rust-id", nil
+		}
+		return "", nil
+	})
+	if err != nil {
+		t.Fatalf("loadOCIImagesParallel failed: %v", err)
+	}
+	if id != "sha256:rust-id" {
+		t.Fatalf("got rust image ID %q, want sha256:rust-id", id)
+	}
+
+	// Verify the originating failure is not masked by a sibling killed on cancel
+	// (such as exec.CommandContext returning "signal: killed" in an earlier index).
+	rootErr := errors.New("docker load failed")
+	_, err = loadOCIImagesParallel(context.Background(), images, paths, func(ctx context.Context, img imageEntry, _ string) (string, error) {
+		if img.Tag == "space-data-plane:local" {
+			return "", rootErr
+		}
+		<-ctx.Done()
+		return "", errors.New("signal: killed")
+	})
+	if !errors.Is(err, rootErr) {
+		t.Fatalf("got err %v, want %v", err, rootErr)
+	}
+}
+
+func TestKindPluginPrecreatedCluster(t *testing.T) {
+	t.Setenv("SPACE_SYSTEMTEST_DRY_RUN", "")
+	t.Setenv("SPACE_KIND_PRECREATED_CLUSTER", "1")
+	t.Setenv("SPACE_REPO_ROOT", makeFakeRepoRoot(t))
+
+	manifestBytes, err := json.Marshal(imagesManifest{
+		RustBuild: "release",
+		Images:    []imageEntry{{Tag: "space-api:local", Rlocation: "_main/docker/kind_api_load/tarball.tar"}},
+	})
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+
+	// Missing precreated cluster fails with FailedPrecondition.
+	pMissing := &kindPlugin{
+		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
+		clusterExistsFn: func(context.Context, string) (bool, error) { return false, nil },
+	}
+	_, err = pMissing.CreateFixture(context.Background(), &systemtestpb.CreateRequest{
+		Inputs: map[string]*systemtestpb.Value{
+			"cluster_name":    {Value: &systemtestpb.Value_Str{Str: "space-local"}},
+			"images_manifest": {Value: &systemtestpb.Value_Data{Data: manifestBytes}},
+		},
+	})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("expected FailedPrecondition for missing precreated cluster, got %v", err)
+	}
+
+	// Existing precreated cluster loads images and forwards precreatedCluster=true.
+	var sawPrecreated bool
+	pExists := &kindPlugin{
+		lockClusterFn:   func(string) (func(), error) { return func() {}, nil },
+		clusterExistsFn: func(context.Context, string) (bool, error) { return true, nil },
+		loadImagesFn:    func(context.Context, *imagesManifest) (string, error) { return "sha256:rust", nil },
+		provisionFn: func(_ context.Context, _, _, _, _, _, _, _, kubeconfigPath, _ string, precreated bool) (bool, error) {
+			sawPrecreated = precreated
+			return false, writePrivateFile(kubeconfigPath, []byte("apiVersion: v1\n"))
+		},
+	}
+	resp, err := pExists.CreateFixture(context.Background(), &systemtestpb.CreateRequest{
+		Inputs: map[string]*systemtestpb.Value{
+			"cluster_name":    {Value: &systemtestpb.Value_Str{Str: "space-local"}},
+			"images_manifest": {Value: &systemtestpb.Value_Data{Data: manifestBytes}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateFixture with precreated cluster failed: %v", err)
+	}
+	if !sawPrecreated {
+		t.Fatal("expected precreatedCluster=true to propagate to provisionFn")
+	}
+	var state instanceState
+	if err := json.Unmarshal(resp.GetInstanceData(), &state); err == nil && state.KubeconfigDir != "" {
+		_ = os.RemoveAll(state.KubeconfigDir)
+	}
 }
